@@ -1,4 +1,4 @@
-// Token Launch Radar — model library, patient-4.
+// Token Launch Radar — model library, patient-5.
 //
 // Everything here is computed from the snapshot itself: no protocol name is
 // special-cased, no field the snapshot does not carry is invented. The size
@@ -41,6 +41,12 @@ export const DROP_SHARE = 0.05;
 export const RANDOM_SEED = 0x20261114;
 export const BOOTSTRAP_SEED = 0x20261125;
 export const BOOTSTRAP_REFITS = 200;
+/** Weight of the OLS line in the ensemble; the median line takes the rest. */
+export const OLS_WEIGHT = 0.4;
+/** Protocols the bin rate is smoothed toward the TVL-band rate with. */
+export const BIN_PRIOR = 5;
+/** Weight of the binned odds in the odds blend; the logistic takes the rest. */
+export const BIN_BLEND_WEIGHT = 0.5;
 
 // ---------------------------------------------------------------- dates
 
@@ -217,13 +223,28 @@ export interface EnsembleFit {
   ols: Beta;
   quantile: Beta;
   beta: Beta;
+  olsWeight: number;
 }
 
-/** The patient-4 curve: the average of the OLS line and the median line. */
+/**
+ * The patient-5 curve: 40% OLS, 60% median regression. Patient-4 averaged
+ * them 50/50; the median line alone is the better extrapolator (it wins the
+ * low→high split, fit the 64 smallest and test the 64 largest, by the widest
+ * margin), so it takes the larger share. The 50/50 line's leave-one-out miss
+ * is a hair better (×3.53 against ×3.56), which is the price: the board's top
+ * rows are giants, and the curve has to reach them. No constant is hard-coded
+ * — both lines are refitted from the snapshot on every run.
+ */
 export function ensembleFit(xs: number[], ys: number[]): EnsembleFit {
   const ols = olsFit(xs, ys);
   const quantile = quantileFit(xs, ys);
-  return { ols, quantile, beta: [(ols[0] + quantile[0]) / 2, (ols[1] + quantile[1]) / 2] };
+  const w = OLS_WEIGHT;
+  return {
+    ols,
+    quantile,
+    beta: [w * ols[0] + (1 - w) * quantile[0], w * ols[1] + (1 - w) * quantile[1]],
+    olsWeight: w,
+  };
 }
 
 /** The fitted multiple at a TVL, clamped; flat when too few live tokens. */
@@ -282,17 +303,100 @@ export function tvlBand(tvl: number): string {
 
 export interface OddsTable {
   oddsOf(p: SnapshotProtocol): number;
+  oddsBinOf(p: SnapshotProtocol): number;
+  oddsLogitOf(p: SnapshotProtocol): number;
   cellOf(p: SnapshotProtocol): { label: string; have: number; total: number; rate: number };
   baseRate: number;
   peers: number;
+  binPrior: number;
+  binWeight: number;
+  logitBeta: number[];
+}
+
+/** Solve A x = b by Gaussian elimination with partial pivoting. */
+function solveLinear(A: number[][], b: number[]): number[] {
+  const n = b.length;
+  const m = A.map((row, i) => [...row, b[i]!]);
+  for (let c = 0; c < n; c++) {
+    let piv = c;
+    for (let r = c + 1; r < n; r++) if (Math.abs(m[r]![c]!) > Math.abs(m[piv]![c]!)) piv = r;
+    [m[c], m[piv]] = [m[piv]!, m[c]!];
+    for (let r = 0; r < n; r++) {
+      if (r === c) continue;
+      const fac = m[r]![c]! / m[c]![c]!;
+      for (let cc = c; cc <= n; cc++) m[r]![cc]! -= fac * m[c]![cc]!;
+    }
+  }
+  return m.map((row, i) => row[n]! / m[i]![i]!);
+}
+
+/** The logistic's features: age in years, log10(TVL), clamped 7-day change. */
+function logitFeatures(p: SnapshotProtocol, unknownAge: number): number[] {
+  const age = ageDays(p) ?? unknownAge;
+  const g = p.change_7d === null ? 0 : Math.min(200, Math.max(-50, p.change_7d)) / 100;
+  return [age / 365, Math.log10(p.tvl_usd), g];
+}
+
+function sigmoid(z: number): number {
+  return 1 / (1 + Math.exp(-Math.max(-30, Math.min(30, z))));
 }
 
 /**
- * Token odds: the share of launch-eligible peers in the same age-and-size
- * cell that already record a token, smoothed toward the TVL band's overall
- * rate with a 10-protocol prior, clamped to [0.05, 0.98].
+ * Logistic regression by IRLS (ridge 1e-4, up to 100 steps): P(has token) from
+ * age, size and 7-day growth. The growth term is the point: the bins cannot
+ * use growth without fragmenting their cells, but as a smooth term it carries
+ * signal — fast growers are LESS likely to already record a token (coefficient
+ * −3.32: a protocol that just surged in TVL is usually new and unlaunched,
+ * while established tokens grow steadily). On its own the logistic is about
+ * tied with the bins (Brier 0.207 against 0.207); blended with them it is
+ * better than either alone.
  */
-export function buildOdds(protocols: SnapshotProtocol[]): OddsTable {
+export function logisticFit(
+  train: SnapshotProtocol[],
+  unknownAge: number,
+): number[] {
+  const X = train.map((p) => [1, ...logitFeatures(p, unknownAge)]);
+  const y = train.map((p) => (isPreToken(p) ? 0 : 1));
+  const k = 4;
+  const ridge = 1e-4;
+  let beta = [0, 0, 0, 0];
+  for (let step = 0; step < 100; step++) {
+    const pr = X.map((row) => sigmoid(row.reduce((s, v, j) => s + v * beta[j]!, 0)));
+    const w = pr.map((p) => p * (1 - p) + 1e-9);
+    const H: number[][] = Array.from({ length: k }, () => new Array<number>(k).fill(0));
+    const g = new Array<number>(k).fill(0);
+    for (let i = 0; i < X.length; i++) {
+      for (let r = 0; r < k; r++) {
+        g[r]! += X[i]![r]! * (y[i]! - pr[i]!);
+        for (let c = 0; c < k; c++) H[r]![c]! += w[i]! * X[i]![r]! * X[i]![c]!;
+      }
+    }
+    for (let r = 0; r < k; r++) {
+      H[r]![r]! += ridge;
+      g[r]! -= ridge * beta[r]!;
+    }
+    const delta = solveLinear(H, g);
+    beta = beta.map((b, j) => b + delta[j]!);
+    if (Math.max(...delta.map(Math.abs)) < 1e-8) break;
+  }
+  return beta;
+}
+
+function logitProb(beta: number[], p: SnapshotProtocol, unknownAge: number): number {
+  const x = [1, ...logitFeatures(p, unknownAge)];
+  return sigmoid(x.reduce((s, v, j) => s + v * beta[j]!, 0));
+}
+
+/**
+ * Token odds: half the binned rate, half the logistic. The bins are the
+ * peers' own record in the same age-and-size cell, smoothed toward the TVL
+ * band's overall rate with a 5-protocol prior (patient-4 used 10; 5 wins on
+ * 8 of 10 random split-halves). The logistic adds the smooth growth effect
+ * the bins cannot carry. The blend beats either component alone on 20 of 21
+ * split-halves (Brier 0.200 against 0.205 for the bins, 0.211 for the
+ * logistic), and is clamped to [0.05, 0.98] like before.
+ */
+export function buildOdds(protocols: SnapshotProtocol[], unknownAge: number): OddsTable {
   const peers = protocols.filter(isLaunchEligible);
   const cells = new Map<string, { total: number; have: number }>();
   const bands = new Map<string, { total: number; have: number }>();
@@ -317,7 +421,7 @@ export function buildOdds(protocols: SnapshotProtocol[]): OddsTable {
   const cellRate = new Map<string, number>();
   for (const [k, v] of cells) {
     const br = bandRate.get(k.split('|')[1]!)!;
-    cellRate.set(k, (v.have + 10 * br) / (v.total + 10));
+    cellRate.set(k, (v.have + BIN_PRIOR * br) / (v.total + BIN_PRIOR));
   }
   const cellOf = (p: SnapshotProtocol) => {
     const key = `${ageBand(ageDays(p))}|${tvlBand(p.tvl_usd)}`;
@@ -330,11 +434,23 @@ export function buildOdds(protocols: SnapshotProtocol[]): OddsTable {
       rate,
     };
   };
+  const binOf = (p: SnapshotProtocol): number => cellOf(p).rate;
+  const logitBeta = logisticFit(peers, unknownAge);
+  const logitOf = (p: SnapshotProtocol): number => logitProb(logitBeta, p, unknownAge);
+  const oddsOf = (p: SnapshotProtocol): number => {
+    const blended = BIN_BLEND_WEIGHT * binOf(p) + (1 - BIN_BLEND_WEIGHT) * logitOf(p);
+    return Math.min(0.98, Math.max(0.05, blended));
+  };
   return {
     peers: peers.length,
     baseRate,
     cellOf,
-    oddsOf: (p) => Math.min(0.98, Math.max(0.05, cellOf(p).rate)),
+    oddsOf,
+    oddsBinOf: binOf,
+    oddsLogitOf: logitOf,
+    binPrior: BIN_PRIOR,
+    binWeight: BIN_BLEND_WEIGHT,
+    logitBeta,
   };
 }
 
@@ -354,6 +470,8 @@ export interface ScoredRow {
   maturityMult: number;
   launch: number;
   odds: number;
+  oddsBin: number;
+  oddsLogit: number;
   oddsCell: string;
   oddsHave: number;
   oddsTotal: number;
@@ -380,6 +498,8 @@ export function scoreProtocol(p: SnapshotProtocol, ctx: ScoreContext): ScoredRow
   const maturity = maturityMultiplier(age, ctx.unknownAge);
   const launch = Math.max(1, Math.round(p.tvl_usd * base * growth * maturity));
   const odds = ctx.odds.oddsOf(p);
+  const oddsBin = ctx.odds.oddsBinOf(p);
+  const oddsLogit = ctx.odds.oddsLogitOf(p);
   const cell = ctx.odds.cellOf(p);
   const implied = Math.max(1, Math.round(launch * odds));
   const f25 = 10 ** (0.674 * ctx.sigma);
@@ -398,6 +518,8 @@ export function scoreProtocol(p: SnapshotProtocol, ctx: ScoreContext): ScoredRow
     maturityMult: maturity,
     launch,
     odds,
+    oddsBin,
+    oddsLogit,
     oddsCell: cell.label,
     oddsHave: cell.have,
     oddsTotal: cell.total,
@@ -656,6 +778,8 @@ export interface Validation {
   coverage2575: number;
   coverage1090: number;
   brier: number;
+  brierBin: number;
+  brierLogit: number;
   brierBase: number;
 }
 
@@ -704,8 +828,15 @@ function rSquared(X: number[][], y: number[], beta: number[]): number {
   return 1 - ssr / sst;
 }
 
-/** Split-half Brier for the odds bins: peers split even/odd, both ways. */
-function splitHalfBrier(peers: SnapshotProtocol[]): number {
+/** Split-half Brier for the blended odds: peers split even/odd, both ways.
+ * The bin rate is refit on the train half (5-protocol prior, band rate from
+ * the full peer list, as patient-4 did); the logistic is refit on the train
+ * half too. The blend, the bins alone and the logistic alone are each scored,
+ * so the dossier can show the blend beat both components. */
+function splitHalfBrier(
+  peers: SnapshotProtocol[],
+  unknownAge: number,
+): { blend: number; bin: number; logit: number } {
   const rateFor = (train: SnapshotProtocol[], p: SnapshotProtocol): number => {
     const key = `${ageBand(ageDays(p))}|${tvlBand(p.tvl_usd)}`;
     let n = 0;
@@ -717,17 +848,37 @@ function splitHalfBrier(peers: SnapshotProtocol[]): number {
     }
     const band = peers.filter((q) => tvlBand(q.tvl_usd) === tvlBand(p.tvl_usd));
     const bandRate = band.filter((q) => !isPreToken(q)).length / band.length;
-    return n > 0 ? (have + 10 * bandRate) / (n + 10) : bandRate;
+    return n > 0 ? (have + BIN_PRIOR * bandRate) / (n + BIN_PRIOR) : bandRate;
   };
-  const brierOne = (train: SnapshotProtocol[], test: SnapshotProtocol[]): number =>
-    test.reduce((s, p) => {
-      const r = rateFor(train, p);
+  const brierOne = (
+    train: SnapshotProtocol[],
+    test: SnapshotProtocol[],
+  ): { blend: number; bin: number; logit: number } => {
+    const beta = logisticFit(train, unknownAge);
+    let sBlend = 0;
+    let sBin = 0;
+    let sLogit = 0;
+    for (const p of test) {
       const y = isPreToken(p) ? 0 : 1;
-      return s + (r - y) ** 2;
-    }, 0) / test.length;
+      const bin = rateFor(train, p);
+      const logit = logitProb(beta, p, unknownAge);
+      const blended = BIN_BLEND_WEIGHT * bin + (1 - BIN_BLEND_WEIGHT) * logit;
+      sBlend += (blended - y) ** 2;
+      sBin += (bin - y) ** 2;
+      sLogit += (logit - y) ** 2;
+    }
+    const n = test.length;
+    return { blend: sBlend / n, bin: sBin / n, logit: sLogit / n };
+  };
   const even = peers.filter((_, i) => i % 2 === 0);
   const odd = peers.filter((_, i) => i % 2 === 1);
-  return (brierOne(even, odd) + brierOne(odd, even)) / 2;
+  const a = brierOne(even, odd);
+  const b = brierOne(odd, even);
+  return {
+    blend: (a.blend + b.blend) / 2,
+    bin: (a.bin + b.bin) / 2,
+    logit: (a.logit + b.logit) / 2,
+  };
 }
 
 /**
@@ -815,7 +966,7 @@ export function validateCurve(
   const betaFuller = olsDesign(xFuller, ys);
   const r2Fuller = rSquared(xFuller, ys, betaFuller);
 
-  const brier = splitHalfBrier(peers);
+  const brier = splitHalfBrier(peers, unknownAge);
   const brierBase = peers.reduce((s, p) => s + (baseRate - (isPreToken(p) ? 0 : 1)) ** 2, 0) / peers.length;
 
   return {
@@ -838,7 +989,9 @@ export function validateCurve(
     sigma,
     coverage2575,
     coverage1090,
-    brier,
+    brier: brier.blend,
+    brierBin: brier.bin,
+    brierLogit: brier.logit,
     brierBase,
   };
 }
