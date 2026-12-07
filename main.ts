@@ -1,4 +1,4 @@
-// Token Launch Radar — entrypoint, patient-4.
+// Token Launch Radar — entrypoint, patient-5.
 //
 // Reads the sealed snapshot, fits the ensemble size curve, scores every
 // rankable pre-token protocol, validates the curve on five held-out tests,
@@ -49,14 +49,14 @@ import {
   type SnapshotProtocol,
 } from './lib/model.ts';
 
-const MODEL_VERSION = 'patient-4';
+const MODEL_VERSION = 'patient-5';
 const SNAPSHOT_PATH = process.argv[2] ?? '/input/snapshot.json';
 const OUT_DIR = process.argv[3] ?? '/output';
 const REPO_DIR = dirname(fileURLToPath(import.meta.url));
 
 const sha256 = (bytes: Uint8Array): string => createHash('sha256').update(bytes).digest('hex');
 const fail = (msg: string): never => {
-  throw new Error(`patient-4: ${msg}`);
+  throw new Error(`patient-5: ${msg}`);
 };
 
 function main(): void {
@@ -78,7 +78,7 @@ function main(): void {
     .filter((a): a is number => a !== null);
   const unknownAge = median(knownPreAges);
 
-  const odds = buildOdds(protocols);
+  const odds = buildOdds(protocols, unknownAge);
   const peers = protocols.filter(isLaunchEligible);
 
   const xs = comps.map((p) => Math.log10(p.tvl_usd));
@@ -150,6 +150,8 @@ function main(): void {
       maturity_mult: Math.round(row.maturityMult * 1e6) / 1e6,
       launch_value_usd: row.launch,
       odds: Math.round(row.odds * 1e6) / 1e6,
+      odds_bin: Math.round(row.oddsBin * 1e6) / 1e6,
+      odds_logit: Math.round(row.oddsLogit * 1e6) / 1e6,
       odds_cell: row.oddsCell,
       odds_have: row.oddsHave,
       odds_total: row.oddsTotal,
@@ -206,6 +208,7 @@ function main(): void {
       ols: fit === null ? null : fit.ols,
       quantile: fit === null ? null : fit.quantile,
       ensemble: beta,
+      ols_weight: fit === null ? null : fit.olsWeight,
       n_live: comps.length,
       r2: Math.round(validation.r2 * 1000) / 1000,
       r2_fuller: Math.round(validation.r2Fuller * 1000) / 1000,
@@ -234,10 +237,15 @@ function main(): void {
       random_seed: `0x${RANDOM_SEED.toString(16)}`,
     },
     odds: {
-      brier_binned: Math.round(validation.brier * 1000) / 1000,
+      brier: Math.round(validation.brier * 1000) / 1000,
+      brier_bin: Math.round(validation.brierBin * 1000) / 1000,
+      brier_logit: Math.round(validation.brierLogit * 1000) / 1000,
       brier_base: Math.round(validation.brierBase * 1000) / 1000,
       base_rate: Math.round(odds.baseRate * 1000) / 1000,
       peers: odds.peers,
+      bin_prior: odds.binPrior,
+      bin_weight: odds.binWeight,
+      logit_beta: odds.logitBeta.map((v) => Math.round(v * 10000) / 10000),
     },
     verdicts: {
       FARM: verdictCounts.FARM,
@@ -306,12 +314,12 @@ function main(): void {
   // ---- report ----
   const fmt = (n: number, d = 2) => n.toFixed(d);
   console.log(`model ${MODEL_VERSION} — snapshot ${snap.as_of}, ${protocols.length} protocols`);
-  console.log(`fit OLS [${fit!.ols.map((v) => fmt(v, 4)).join(', ')}] quantile [${fit!.quantile.map((v) => fmt(v, 4)).join(', ')}] ensemble [${beta!.map((v) => fmt(v, 4)).join(', ')}]`);
+  console.log(`fit OLS [${fit!.ols.map((v) => fmt(v, 4)).join(', ')}] quantile [${fit!.quantile.map((v) => fmt(v, 4)).join(', ')}] ensemble ${fit!.olsWeight} OLS + ${1 - fit!.olsWeight} median [${beta!.map((v) => fmt(v, 4)).join(', ')}]`);
   console.log(`R2 size-only ${fmt(validation.r2, 3)} fuller ${fmt(validation.r2Fuller, 3)} growth ${fmt(validation.growthCoef, 2)} (fuller ${fmt(validation.growthCoefFuller, 2)}) age ${fmt(validation.ageCoef, 2)}`);
   console.log(`sigma LOO ${fmt(validation.sigma, 4)} factor P25-P75 x${fmt(10 ** (0.674 * validation.sigma), 2)} P10-P90 x${fmt(10 ** (1.645 * validation.sigma), 2)} coverage ${(validation.coverage2575 * 100).toFixed(1)}% / ${(validation.coverage1090 * 100).toFixed(1)}%`);
   console.log(`LOO x${fmt(validation.loo)} (flat x${fmt(validation.looFlat)}) low->high x${fmt(validation.lowHigh)} (x${fmt(validation.lowHighFlat)}) high->low x${fmt(validation.highLow)} (x${fmt(validation.highLowFlat)})`);
   console.log(`random x10 x${fmt(validation.rand10)} (flat x${fmt(validation.rand10Flat)}) walk-forward x${fmt(validation.walkForward)} (flat x${fmt(validation.walkForwardFlat)}, test n=${validation.walkTestN})`);
-  console.log(`odds Brier binned ${fmt(validation.brier, 3)} base ${fmt(validation.brierBase, 3)} base rate ${fmt(odds.baseRate, 3)} peers ${odds.peers}`);
+  console.log(`odds Brier blend ${fmt(validation.brier, 3)} (bin ${fmt(validation.brierBin, 3)}, logit ${fmt(validation.brierLogit, 3)}) base ${fmt(validation.brierBase, 3)} base rate ${fmt(odds.baseRate, 3)} peers ${odds.peers} bin prior ${odds.binPrior} logit beta [${odds.logitBeta.map((v) => fmt(v, 3)).join(', ')}]`);
   console.log(`rows ${board.length} watchlist ${covered.length}/40 total implied $${totalImplied.toLocaleString('en-US')} top1 ${board[0]!.slug} $${board[0]!.implied_value_usd.toLocaleString('en-US')} rank198 ${board[197]!.slug} $${board[197]!.implied_value_usd.toLocaleString('en-US')}`);
   console.log(`top20 ${board.slice(0, 20).map((r) => r.slug).join(' ')}`);
   console.log(`verdicts FARM ${verdictCounts.FARM} THIN ${verdictCounts.THIN} SKIP ${verdictCounts.SKIP} thin-only-at-P75 ${middleOnlyP75} thin-at-point ${thinAtPoint}`);
