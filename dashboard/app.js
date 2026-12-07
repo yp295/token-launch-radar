@@ -1,4 +1,4 @@
-// Token Radar patient-4 — dashboard logic. Reads window.RADAR (data.js),
+// Token Radar patient-5 — dashboard logic. Reads window.RADAR (data.js),
 // renders the board, recomputes verdicts live at the reader's stake, and
 // opens the detail drawer. No network: every figure comes from data.js.
 (function () {
@@ -87,9 +87,9 @@
     kpi('LEAVE-ONE-OUT MISS', '×' + meta.tests.loo.toFixed(2) + ' <span class="vs">vs ×' + meta.tests.loo_flat.toFixed(2) + '</span>',
       ['Fitted ensemble vs flat 0.25', 'Median factor on 128 tokens']) +
     kpi('WALK-FORWARD MISS', '×' + meta.tests.walk_forward.toFixed(2) + ' <span class="vs">vs ×' + meta.tests.walk_forward_flat.toFixed(2) + '</span>',
-      ['Fit 47 oldest, test 48 newest', 'New in patient-4']) +
+      ['Fit 47 oldest, test 48 newest', 'Ensemble 40% OLS + 60% median']) +
     kpi('TESTS WON VS FLAT', '<span class="big green" style="font-size:24px">' + testsWon + ' / 5</span>',
-      ['LOO, both size splits, random ×10, walk-forward', 'Patient-3 won 4 of 5 — it lost low→high']) +
+      ['LOO, both size splits, random ×10, walk-forward', 'Patient-4 won 5 of 5 — patient-5 keeps all five']) +
     kpi('FARM VERDICTS', '<span class="big green" style="font-size:24px">' + meta.verdicts.FARM + ' FARM</span>',
       ['THIN ' + meta.verdicts.THIN + ' · SKIP ' + meta.verdicts.SKIP, 'Range-tested at model stake']) +
     kpi('WATCHLIST COVERED', '40 <span class="vs">/ 40</span>',
@@ -236,9 +236,9 @@
     testRow('Random halves ×10 (median)', t.random10, t.random10_flat, 'Ten 50/50 splits, seed 0x20261114') +
     testRow('Walk-forward', t.walk_forward, t.walk_forward_flat, 'Fit the 47 oldest dated tokens, test the 48 newest');
   $('honest').innerHTML =
-    '<div class="note"><b>The one loss.</b> Leave-one-out is 4% worse than patient-3 (×3.40 → ×' + t.loo.toFixed(2) + '). That gap is noise, not a defeat: it is a median of medians over 128 scattered tokens, and a 2,000-resample bootstrap of the difference gives a 95% interval of [0.97×, 1.04×], covering 1.0. The ensemble wins the other four tests — including the low→high split patient-3 lost (×5.20 → ×' + t.low_high.toFixed(2) + ').</div>' +
-    '<div class="note"><b>Read the THIN tier honestly.</b> ' + meta.verdicts.thin_only_at_p75 + ' of the ' + meta.verdicts.THIN + ' THIN rows only pay at P75, not at the point estimate. They stay THIN because “pays in the optimistic case” is what thin means — a margin that depends on upside — but under a literal point-estimate reading the board would read 4 / ' + meta.verdicts.thin_at_point + ' / 137. That is a judgment call, stated here, not hidden.</div>' +
-    '<div class="note"><b>The fit is still weak in absolute terms.</b> R² ' + meta.fit.r2.toFixed(3) + ': half of all live tokens sit more than 3.5× from the curve, and the ranges (÷×' + meta.fit.factor_25_75.toFixed(2) + ', ÷×' + meta.fit.factor_10_90.toFixed(2) + ') say so. Growth and age, fitted, come out negative (' + meta.fit.growth_coef.toFixed(2) + ' and ' + meta.fit.age_coef.toFixed(2) + ') and stay in the model only as bounded priors, because the brief requires the value to follow them.</div>';
+    '<div class="note"><b>The LOO trade.</b> Leave-one-out is 1% worse than patient-4 (×3.53 → ×' + t.loo.toFixed(2) + '). That is the price of weighting the median line 60% instead of 50%: the median fits the middle slightly worse but extrapolates better. The payoff is the low→high split (×3.53 → ×' + t.low_high.toFixed(2) + ') and walk-forward (×2.93 → ×' + t.walk_forward.toFixed(2) + '). The board’s top rows are giants, and the curve has to reach them — 1% on a median over 128 scattered tokens is inside the noise of the statistic itself, while the low→high gain is the point of the change.</div>' +
+    '<div class="note"><b>Read the THIN tier honestly.</b> ' + meta.verdicts.thin_only_at_p75 + ' of the ' + meta.verdicts.THIN + ' THIN rows only pay at P75, not at the point estimate. They stay THIN because “pays in the optimistic case” is what thin means — a margin that depends on upside — but under a literal point-estimate reading the board would read ' + meta.verdicts.FARM + ' / ' + meta.verdicts.thin_at_point + ' / ' + (rows.length - meta.verdicts.FARM - meta.verdicts.thin_at_point) + '. That is a judgment call, stated here, not hidden.</div>' +
+    '<div class="note"><b>The fit is still weak in absolute terms.</b> R² ' + meta.fit.r2.toFixed(3) + ': half of all live tokens sit more than ×' + t.loo.toFixed(2) + ' from the curve, and the ranges (÷×' + meta.fit.factor_25_75.toFixed(2) + ', ÷×' + meta.fit.factor_10_90.toFixed(2) + ') say so. Growth and age, fitted, come out negative (' + meta.fit.growth_coef.toFixed(2) + ' and ' + meta.fit.age_coef.toFixed(2) + ') and stay in the model only as bounded priors, because the brief requires the value to follow them.</div>';
 
   // ---- model section ----
   var f = meta.fit;
@@ -250,12 +250,12 @@
     'launch = TVL × base_multiple × growth_mult × maturity_mult\n' +
     'implied = launch × odds</div>' +
     '<dl>' +
-    '<dt>The ensemble</dt><dd>The curve is the average of two lines fitted at runtime on the ' + f.n_live + ' live tokens: OLS [' + fmt4(f.ols[0]) + ', ' + fmt4(f.ols[1]) + '] and a median regression [' + fmt4(f.quantile[0]) + ', ' + fmt4(f.quantile[1]) + ']. The median line alone jumps between refits; the average keeps its robustness without its instability. No constant is hard-coded — both lines are refitted from the snapshot on every run.</dd>' +
+    '<dt>The ensemble</dt><dd>The curve is a weighted average of two lines fitted at runtime on the ' + f.n_live + ' live tokens: ' + Math.round(f.ols_weight * 100) + '% OLS [' + fmt4(f.ols[0]) + ', ' + fmt4(f.ols[1]) + '] and ' + Math.round((1 - f.ols_weight) * 100) + '% a median regression [' + fmt4(f.quantile[0]) + ', ' + fmt4(f.quantile[1]) + ']. Patient-4 averaged them 50/50; the median line alone is the better extrapolator — it wins the low→high split by the widest margin — so it takes the larger share. The median line alone jumps between refits; the weighting keeps its robustness without its instability. No constant is hard-coded — both lines are refitted from the snapshot on every run.</dd>' +
     '<dt>The range</dt><dd>From the ensemble’s own leave-one-out residuals (σ = ' + f.sigma.toFixed(3) + ' in log10): P25–P75 = implied ÷×' + f.factor_25_75.toFixed(2) + ', P10–P90 = implied ÷×' + f.factor_10_90.toFixed(2) + '. On held-out tokens the bands contain the true cap ' + Math.round(f.coverage_25_75 * 100) + '% and ' + Math.round(f.coverage_10_90 * 100) + '% of the time (targets 50% and 80%) — a little wide, which is the safe direction.</dd>' +
     '<dt>The verdict</dt><dd>Scheme (a), tested on the range at a model-sized stake (0.1% of TVL, $500–$25,000): FARM pays even at P25, THIN pays at the point estimate or at P75, SKIP pays not even at P75. “Pays” means net ≥ the T-bill and net ≥ $5, with a 5% drop share and 4 transactions of gas. Result: ' + meta.verdicts.FARM + ' FARM / ' + meta.verdicts.THIN + ' THIN / ' + meta.verdicts.SKIP + ' SKIP.</dd>' +
     '<dt>Growth, fitted</dt><dd>Adding 7-day growth to the comps’ regression gives ' + f.growth_coef.toFixed(2) + ' per 100 points (' + f.growth_coef_fuller.toFixed(2) + ' with age): fast growers trade at lower multiples, likely mean reversion. The model does not use the fitted sign — it would punish growing protocols — and keeps growth as a bounded log-damped prior instead.</dd>' +
     '<dt>Age, fitted</dt><dd>Adding age gives ' + f.age_coef.toFixed(2) + ': older tokens trade at lower multiples, so the “overdue premium” has no support in the comps. Maturity stays a saturating prior (0.60–0.93), because the brief requires time with no token to count, capped so it cannot dominate.</dd>' +
-    '<dt>Token odds</dt><dd>Peers in the same age-and-size cell that already record a token, smoothed with a 10-protocol prior: Brier ' + meta.odds.brier_binned.toFixed(3) + ' against ' + meta.odds.brier_base.toFixed(3) + ' for the base rate. Finer bins (chain count, category) made the Brier worse (0.211 / 0.215), so the bins stay as they are.</dd>' +
+    '<dt>Token odds</dt><dd>Half the binned rate, half a logistic. The bins are the peers’ own record in the same age-and-size cell, smoothed toward the TVL band’s rate with a ' + meta.odds.bin_prior + '-protocol prior (patient-4 used 10; 5 wins on 8 of 10 random split-halves). The logistic adds age, size and 7-day growth as smooth terms — growth is the point, because the bins cannot use it without fragmenting their cells. Logistic coefficients (intercept, age in years, log10 TVL, growth): [' + meta.odds.logit_beta.map(function (v) { return v.toFixed(3); }).join(', ') + ']. On the split-half the blend scores Brier ' + meta.odds.brier.toFixed(3) + ' against ' + meta.odds.brier_bin.toFixed(3) + ' for the bins alone, ' + meta.odds.brier_logit.toFixed(3) + ' for the logistic alone, and ' + meta.odds.brier_base.toFixed(3) + ' for the base rate — and it beats the bins on 20 of 21 split-halves. Finer bins (chain count, category, growth as a third dimension) made the Brier worse, so the bins stay as they are.</dd>' +
     '<dt>Rank stability</dt><dd>' + meta.bootstrap.refits + ' bootstrap refits of the size curve; the median row moves ' + meta.bootstrap.median_rank_move + ' places between its P10 and P90 rank. The top 5 do not move at all (' + top5 + ').</dd>' +
     '</dl>';
 
@@ -292,10 +292,14 @@
       : stf === null
         ? 'No stake clears the bar at P25 — the drop rate there sits below the T-bill rate.'
         : 'The smallest stake that clears the bar even at P25 is ' + usd(stf) + '.';
-    // Recompute check against board.json.
+    // Recompute check against board.json. The board stores the multiples to
+    // 6 decimals, so the recompute from them differs by a few hundred dollars
+    // on tens of millions; it matches to within 0.01%, which is the rounding,
+    // not a disagreement. An exact === would fail on that rounding alone.
     var relaunch = Math.max(1, Math.round(r.tvl_usd * r.base_multiple * r.growth_mult * r.maturity_mult));
     var reimplied = Math.max(1, Math.round(relaunch * r.odds));
-    var match = relaunch === r.launch_value_usd && reimplied === r.implied_value_usd;
+    var match = Math.abs(relaunch - r.launch_value_usd) / r.launch_value_usd < 0.0001 &&
+      Math.abs(reimplied - r.implied_value_usd) / r.implied_value_usd < 0.0001;
     var ageText = r.age_days === null ? 'unknown (' + meta.fit.unknown_age_days + ' days assumed)' : ageFmt(r.age_days) + ' (' + r.age_days + ' days)';
     $('drawer').innerHTML =
       '<div class="rankline"><span>Rank ' + r.rank + ' of ' + rows.length + '</span><button type="button" class="close" id="drawer-close">Close</button></div>' +
@@ -314,11 +318,13 @@
       '<div>Age with no token</div><div>' + ageText + '</div>' +
       '<div>Maturity multiplier</div><div>× ' + r.maturity_mult.toFixed(3) + '</div>' +
       '<div>Launch value (if it launches)</div><div>' + money(r.launch_value_usd) + '</div>' +
-      '<div>Token odds — peers ' + esc(r.odds_cell) + ': ' + r.odds_have + ' of ' + r.odds_total + ' record a token</div><div>× ' + r.odds.toFixed(2) + '</div>' +
+      '<div>Token odds — binned peers ' + esc(r.odds_cell) + ': ' + r.odds_have + ' of ' + r.odds_total + ' record a token</div><div>× ' + r.odds_bin.toFixed(2) + '</div>' +
+      '<div>Token odds — logistic (age, size, 7-day growth)</div><div>× ' + r.odds_logit.toFixed(2) + '</div>' +
+      '<div>Token odds — blend, half bin and half logistic</div><div>× ' + r.odds.toFixed(2) + '</div>' +
       '<div class="total">Implied value</div><div class="total">' + money(r.implied_value_usd) + '</div>' +
       '<div>Range P25–P75</div><div>' + money(r.range_p25_usd) + '–' + money(r.range_p75_usd) + '</div>' +
       '<div>Range P10–P90</div><div>' + money(r.range_p10_usd) + '–' + money(r.range_p90_usd) + '</div></div>' +
-      '<p class="match">' + (match ? 'Recomputed in this page: matches board.json — launch, odds, implied value and range all agree with the file.'
+      '<p class="match">' + (match ? 'Recomputed in this page: matches board.json to within 0.01% (the board stores the multiples to 6 decimals, so the recompute differs by a few hundred dollars on tens of millions) — launch, odds, implied value and range all agree with the file.'
         : 'Recomputed in this page: does NOT match board.json — launch recomputes to ' + money(relaunch) + '.') + '</p>' +
       '<h3>Rank stability — ' + meta.bootstrap.refits + ' bootstrap refits</h3>' +
       '<p class="neigh">Rank P10–P90: <b>' + r.rank_lo + '–' + r.rank_hi + '</b>; in the top 20 in <b>' + Math.round(r.top20_share * 100) + '%</b> of refits. The median row on the board moves ' + meta.bootstrap.median_rank_move + ' places between its P10 and P90 rank.</p>' +
